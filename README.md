@@ -128,7 +128,7 @@ All endpoints accept an optional `lang` query param / body field (e.g. `lang=hi`
 - 🩺 **Symptom Analysis** — text or voice → LLM triage with severity indicators
 - ⏰ **Medicine Reminders** — auto-scheduled with TTS voice alerts
 - 📅 **Follow-up Tracker** — days remaining with refill alerts
-- 🏥 **Pharmacy Locator** — Google Places or mock pharmacies
+- 🏥 **Pharmacy Locator** — Google Places or mock pharmacies using **Google Maps**
 - ⚕️ **Pharmacist Portal** — printable dispensing report
 - 🌍 **Multi-language** — English, Hindi, Tamil, Telugu, Kannada, Spanish, French
 

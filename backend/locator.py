@@ -37,7 +37,7 @@ def _enrich_mock(medicine_name: str) -> list[dict]:
             "address":     p["address"],
             "distance_km": p["distance_km"],
             "location":    None,
-            "maps_link":   f"https://www.openstreetmap.org/search?query={p['name'].replace(' ', '+')}",
+            "maps_link":   f"https://www.google.com/maps/dir/?api=1&destination={p['name'].replace(' ', '+')}",
             "available":   _simulate_availability(medicine_name),
         }
         for p in _MOCK_PHARMACIES
@@ -87,7 +87,7 @@ def find_medicine_nearby(medicine_name: str, lat: float | None, lng: float | Non
                     "lng": place.get("lon"),
                 },
                 "distance_km": None,
-                "maps_link": f"https://www.openstreetmap.org/?mlat={place.get('lat')}&mlon={place.get('lon')}",
+                "maps_link": f"https://www.google.com/maps/dir/?api=1&destination={place.get('lat')},{place.get('lon')}",
                 "available": _simulate_availability(medicine_name),
             })
 

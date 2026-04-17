@@ -17,7 +17,7 @@ load_dotenv(dotenv_path=Path(__file__).parent / ".env")
 
 # -- Local module imports ------------------------------------------------------
 from symptom import analyze_text
-from pipeline import run_pipeline
+from prescript_scanner import run_pipeline
 from reminder import initialize, get_today, mark_taken, get_followup
 from locator import find_medicine_nearby
 

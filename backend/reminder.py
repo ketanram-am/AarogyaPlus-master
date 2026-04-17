@@ -1,15 +1,60 @@
 """
-reminder.py - In-memory medicine reminder scheduler
+reminder.py - SQLite medicine reminder scheduler
 Drives: /api/reminders, /api/taken, /api/followup
 """
 
 import re
 import threading
 import time
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import schedule
+
+# -----------------------------------------------------------------------------
+# DATABASE SETUP
+# -----------------------------------------------------------------------------
+
+DB_PATH = Path(__file__).parent / "aarogya.db"
+
+def get_db():
+    # Adding timeout and WAL mode prevents "database is locked" during concurrent API requests.
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=15.0)
+    conn.execute('PRAGMA journal_mode=WAL')
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_db()
+    conn.execute('''CREATE TABLE IF NOT EXISTS medicines (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        medicine_name TEXT,
+        dosage TEXT,
+        schedule TEXT,
+        duration TEXT,
+        food_instruction TEXT,
+        purpose TEXT,
+        image_url TEXT,
+        end_date TEXT
+    )''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS doses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        date TEXT,
+        time TEXT,
+        medicine_name TEXT,
+        slot TEXT,
+        food_instruction TEXT,
+        taken BOOLEAN DEFAULT 0,
+        image_url TEXT,
+        missed_count INTEGER DEFAULT 0
+    )''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
 
 # -----------------------------------------------------------------------------
 # CONFIG
@@ -32,6 +77,22 @@ DOSE_TIMES = {
     "night":     "21:00",
 }
 
+# -----------------------------------------------------------------------------
+# HARDCODED MEDICINE IMAGES
+# -----------------------------------------------------------------------------
+
+def get_image_url(name: str) -> str:
+    n = name.lower()
+    if "dolo" in n or "paracetamol" in n or "crocin" in n:
+        return "https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?w=300&q=80" # Tablets
+    if "syrup" in n or "benadryl" in n or "cough" in n:
+        return "https://images.unsplash.com/photo-1607616117961-0b5c1fb98115?w=300&q=80" # Syrup bottle
+    if "capsule" in n or "amoxicillin" in n or "antibiotic" in n:
+        return "https://images.unsplash.com/photo-1628771065518-0d82f1938462?w=300&q=80" # Capsules
+    if "drop" in n or "eye" in n:
+        return "https://images.unsplash.com/photo-1588661649235-8669e4a3a604?w=300&q=80" # Drops
+    # Fallback to general generic pill image
+    return "https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?w=300&q=80"
 
 # -----------------------------------------------------------------------------
 # TTS (optional - degrades gracefully if pyttsx3 not installed)
@@ -58,10 +119,6 @@ except Exception:
 # GLOBAL STATE
 # -----------------------------------------------------------------------------
 
-MEDS: list[dict]                   = []   # original medicine dicts from pipeline
-SCHEDULE_MAP_DAILY: dict           = {}   # date -> list of dose dicts
-TAKEN: dict[str, bool]             = {}   # "MedName_HH:MM" -> True/False
-MISSED_COUNT: dict[str, int]       = {}
 _SCHEDULER_STARTED: bool           = False
 _LOCK = threading.Lock()
 
@@ -99,34 +156,43 @@ class Medicine:
 def initialize(meds_json: list[dict]) -> None:
     """
     Called after a prescription scan.
-    Builds the daily schedule and starts the background scheduler.
+    Builds the daily schedule, saves to DB, and starts background scheduler.
     """
-    global MEDS, SCHEDULE_MAP_DAILY, TAKEN, MISSED_COUNT, _SCHEDULER_STARTED
+    global _SCHEDULER_STARTED
 
     with _LOCK:
-        MEDS              = meds_json
-        TAKEN             = {}
-        MISSED_COUNT      = {}
-        SCHEDULE_MAP_DAILY = {}
+        conn = get_db()
+        today = date.today()
 
-        today     = date.today()
+        # Overwrite previous for simple hackathon showcase
+        conn.execute('DELETE FROM medicines')
+        conn.execute('DELETE FROM doses')
+
         medicines = [Medicine(**{k: v for k, v in m.items() if k in Medicine.__dataclass_fields__})
                      for m in meds_json]
 
         for med in medicines:
+            end_dt = today + timedelta(days=med.num_days - 1)
+            img = get_image_url(med.medicine_name)
+            
+            conn.execute('''
+                INSERT INTO medicines (medicine_name, dosage, schedule, duration, food_instruction, purpose, image_url, end_date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (med.medicine_name, med.dosage, med.schedule, med.duration, med.food_instruction, med.purpose, img, str(end_dt)))
+
             for d in range(med.num_days):
                 day = today + timedelta(days=d)
-                if day not in SCHEDULE_MAP_DAILY:
-                    SCHEDULE_MAP_DAILY[day] = []
-
+                day_str = str(day)
+                
                 for slot_name, active in zip(["morning", "afternoon", "night"], med.slots):
                     if active:
-                        SCHEDULE_MAP_DAILY[day].append({
-                            "medicine_name":   med.medicine_name,
-                            "time":            DOSE_TIMES[slot_name],
-                            "slot":            slot_name.capitalize(),
-                            "food_instruction": med.food_instruction,
-                        })
+                        conn.execute('''
+                            INSERT INTO doses (date, time, medicine_name, slot, food_instruction, taken, image_url, missed_count)
+                            VALUES (?, ?, ?, ?, ?, 0, ?, 0)
+                        ''', (day_str, DOSE_TIMES[slot_name], med.medicine_name, slot_name.capitalize(), med.food_instruction, img))
+        
+        conn.commit()
+        conn.close()
 
     _start_scheduler()
 
@@ -137,36 +203,41 @@ def initialize(meds_json: list[dict]) -> None:
 
 def get_today() -> list[dict]:
     """Return today's dose schedule with taken status."""
-    today = date.today()
-    doses = SCHEDULE_MAP_DAILY.get(today, [])
-    result = []
-    for dose in doses:
-        key = f"{dose['medicine_name']}_{dose['time']}"
-        result.append({**dose, "taken": TAKEN.get(key, False)})
-    return result
+    conn = get_db()
+    today_str = str(date.today())
+    rows = conn.execute('SELECT * FROM doses WHERE date = ? ORDER BY time ASC', (today_str,)).fetchall()
+    conn.close()
+    
+    # Map row to dict
+    return [dict(r) for r in rows]
 
 
 def mark_taken(medicine_name: str, time: str) -> None:
     """Mark a dose as taken and announce via TTS."""
-    key = f"{medicine_name}_{time}"
-    TAKEN[key] = True
+    conn = get_db()
+    today_str = str(date.today())
+    conn.execute('UPDATE doses SET taken = 1 WHERE date = ? AND medicine_name = ? AND time = ?', 
+                 (today_str, medicine_name, time))
+    conn.commit()
+    conn.close()
     speak(f"{medicine_name} marked as taken.")
 
 
 def get_followup() -> list[dict]:
     """Return days-remaining and end date for each active medicine."""
-    today  = date.today()
+    conn = get_db()
+    rows = conn.execute('SELECT * FROM medicines').fetchall()
+    conn.close()
+    
     result = []
-    for med in MEDS:
-        raw_dur = med.get("duration", "1 Day")
-        match   = re.search(r"\d+", raw_dur)
-        days    = int(match.group()) if match else 1
-        end_dt  = today + timedelta(days=days - 1)
+    today = date.today()
+    for row in rows:
+        end_dt = datetime.strptime(row["end_date"], "%Y-%m-%d").date()
         remaining = max(0, (end_dt - today).days)
         result.append({
-            "medicine_name": med.get("medicine_name", ""),
+            "medicine_name": row["medicine_name"],
             "days_remaining": remaining,
-            "end_date":       str(end_dt),
+            "end_date": row["end_date"],
         })
     return result
 
@@ -175,24 +246,34 @@ def get_followup() -> list[dict]:
 # INTERNAL: SCHEDULER
 # -----------------------------------------------------------------------------
 
-def _trigger(dose: dict) -> None:
-    key = f"{dose['medicine_name']}_{dose['time']}"
-    if not TAKEN.get(key):
-        speak(f"Reminder: Time to take {dose['medicine_name']}.")
+def _trigger(dose_name: str, dose_time: str) -> None:
+    conn = get_db()
+    today_str = str(date.today())
+    row = conn.execute('SELECT taken FROM doses WHERE date=? AND medicine_name=? AND time=?', 
+                       (today_str, dose_name, dose_time)).fetchone()
+    conn.close()
+    
+    if row and not row['taken']:
+        speak(f"Reminder: Time to take {dose_name}.")
 
 
 def _check_missed() -> None:
-    now   = datetime.now().strftime("%H:%M")
-    today = date.today()
-    for dose in SCHEDULE_MAP_DAILY.get(today, []):
-        key = f"{dose['medicine_name']}_{dose['time']}"
-        if dose["time"] < now and not TAKEN.get(key):
-            MISSED_COUNT[key] = MISSED_COUNT.get(key, 0) + 1
-            if MISSED_COUNT[key] == 1:
-                speak(f"You missed your dose of {dose['medicine_name']}.")
-            elif MISSED_COUNT[key] >= 3:
-                print(f"ALERT: CAREGIVER ALERT: {dose['medicine_name']} missed {MISSED_COUNT[key]} times.")
-                speak(f"Alert: {dose['medicine_name']} has been missed multiple times. Please check on the patient.")
+    now = datetime.now().strftime("%H:%M")
+    today_str = str(date.today())
+    conn = get_db()
+    rows = conn.execute('SELECT * FROM doses WHERE date = ? AND time < ? AND taken = 0', (today_str, now)).fetchall()
+    
+    for row in rows:
+        msd = row['missed_count'] + 1
+        conn.execute('UPDATE doses SET missed_count = ? WHERE id = ?', (msd, row['id']))
+        if msd == 1:
+            speak(f"You missed your dose of {row['medicine_name']}.")
+        elif msd >= 3:
+            print(f"ALERT: CAREGIVER ALERT: {row['medicine_name']} missed {msd} times.")
+            speak(f"Alert: {row['medicine_name']} has been missed multiple times.")
+            
+    conn.commit()
+    conn.close()
 
 
 def _start_scheduler() -> None:
@@ -201,9 +282,13 @@ def _start_scheduler() -> None:
         return
 
     schedule.clear()
-    today = date.today()
-    for dose in SCHEDULE_MAP_DAILY.get(today, []):
-        schedule.every().day.at(dose["time"]).do(_trigger, dose)
+    conn = get_db()
+    today_str = str(date.today())
+    rows = conn.execute('SELECT DISTINCT time, medicine_name FROM doses WHERE date = ?', (today_str,)).fetchall()
+    conn.close()
+    
+    for row in rows:
+        schedule.every().day.at(row["time"]).do(_trigger, row["medicine_name"], row["time"])
 
     schedule.every(10).minutes.do(_check_missed)
 
@@ -214,4 +299,4 @@ def _start_scheduler() -> None:
 
     threading.Thread(target=_run, daemon=True, name="AarogyaScheduler").start()
     _SCHEDULER_STARTED = True
-    print("OK Reminder scheduler started.")
+    print("OK Reminder scheduler started with SQLite backend.")
